@@ -17,6 +17,7 @@ option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
 option(MENG_BUILD_TESTS "Build test suite" ON)
 option(MENG_BUILD_BENCHMARKS "Build benchmark suite" ON)
 option(MENG_ENABLE_PROFILER "Enable gperftools profiler in legacy test" OFF)
+option(MENG_GUARD_PAGE "Place a protected guard page below each coroutine stack" ON)
 
 # Platform / Architecture Assembly Selection
 if(WIN32)
@@ -55,6 +56,12 @@ if(MSVC)
     target_compile_options(meng PRIVATE /W4)
 else()
     target_compile_options(meng PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(MENG_GUARD_PAGE)
+    target_compile_definitions(meng PRIVATE MENG_GUARD_PAGE=1)
+else()
+    target_compile_definitions(meng PRIVATE MENG_GUARD_PAGE=0)
 endif()
 
 # Installation & CMake Package Configuration

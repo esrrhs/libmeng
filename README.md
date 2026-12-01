@@ -19,9 +19,9 @@
   - **Pure C API** (`meng.h`): Minimal, zero dependencies, ABI stable, and 100% backward compatible.
   - **Modern C++ API** (`meng.hpp`): C++11/14/17/20 ready, featuring RAII resource management, lambda closures with variable captures, exception propagation across coroutines, and move semantics.
 - **Nested Coroutine Support**: Coroutines can create and schedule sub-coroutines seamlessly.
-- **Thread-Safe**: Uses `thread_local` state isolation, allowing concurrent coroutine execution across multiple worker threads.
+- **Thread isolation**: Uses `thread_local` state so each thread can run its own coroutines in parallel. A single handle must not be used concurrently; a non-running handle may be resumed later on another thread.
 - **Strict ABI Compliance**: Enforces 16-byte stack alignment, ensuring safe execution of vectorized SSE/AVX instructions and modern runtime libraries.
-- **Stack Overflow Canary**: Includes built-in magic canary detection for stack boundary violation prevention.
+- **Stack overflow hardening**: A protected guard page (on by default) sits below each coroutine stack so overflows typically fault. A canary at the stack base is checked when control returns to the caller and when the coroutine is destroyed; a corrupted canary aborts the process. This is detection and hardening, not a guarantee that overflow is well-defined.
 - **Modern CMake Integration**: First-class support for CMake 3.15+, `FetchContent`, `find_package(meng)`, and CTest automated testing.
 
 ---
@@ -66,7 +66,7 @@ int main() {
     }
 
     std::cout << "Done! Final counter: " << counter << std::endl;
-    return 0; // RAII automatically frees coroutine resources
+    return 0; // RAII frees the handle, stack, and closure (not suspended-stack locals)
 }
 ```
 
@@ -119,7 +119,7 @@ int main() {
 ### Standard CMake Workflow
 ```bash
 # Configure
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DMENG_BUILD_TESTS=ON
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DMENG_BUILD_TESTS=ON -DMENG_GUARD_PAGE=ON
 
 # Build
 cmake --build build -j
@@ -163,12 +163,12 @@ target_link_libraries(your_target PRIVATE meng::meng)
 ## 📖 API Reference
 
 ### C API (`meng.h`)
-- `meng * meng_create(meng_main func, size_t stacksize, const void * arg, size_t argsize)`: Create a new coroutine with specified entry function, stack size, and user data.
-- `void meng_run(meng * m)`: Run or resume the coroutine until it yields or terminates.
-- `void meng_yield(meng * m)`: Yield CPU execution back to the caller.
+- `meng * meng_create(meng_main func, size_t stacksize, const void * arg, size_t argsize)`: Create a new coroutine. Returns `NULL` on failure (null `func`, stack/arg size out of range after 16-byte rounding, integer overflow, or allocation failure). `stacksize == 0` selects `MENG_DEFAULT_STACK_SIZE` (64 KB). Valid stacks are in `[MENG_MIN_STACK_SIZE, MENG_MAX_STACK_SIZE]`.
+- `void meng_run(meng * m)`: Run or resume the coroutine until it yields or terminates. Already-ended, already-running, or self-resume calls are rejected.
+- `void meng_yield(meng * m)`: Yield CPU execution back to the caller. Only valid for the current thread's running handle; other handles are rejected.
 - `void meng_yield_current(void)`: Yield execution from the currently running coroutine without needing the handle.
 - `bool meng_end(meng * m)`: Check if the coroutine has finished execution.
-- `void meng_delete(meng * m)`: Destroy the coroutine and release all allocated memory.
+- `void meng_delete(meng * m)`: Destroy the coroutine and release allocated memory. Does not unwind a suspended stack. Refuses to free a currently running handle.
 - `meng * meng_running(void)`: Returns the currently running coroutine in this thread (or NULL if in main thread).
 - `void * meng_get_arg(meng * m)`: Retrieve the pointer to user arguments.
 - `size_t meng_get_arg_size(meng * m)`: Retrieve user argument size in bytes.
@@ -177,12 +177,23 @@ target_link_libraries(your_target PRIVATE meng::meng)
 ### C++ API (`meng.hpp`)
 - `libmeng::coroutine`:
   - `coroutine(Callable&& fn, size_t stack_size = 64 * 1024)`: Constructs a coroutine from any callable (lambda, functor, function).
-  - `bool resume()`: Resumes execution. Propagates uncaught exceptions back to the caller. Returns `true` if suspended and still runnable; `false` if finished.
-  - `void yield()`: Yields execution back to the caller.
+  - `bool resume()`: Resumes execution. Propagates uncaught exceptions back to the caller. Returns `true` if suspended and still runnable; `false` if finished. An invalid or already-running handle is refused.
+  - `void yield()`: Yields execution back to the caller (only valid on the current handle).
   - `bool done() const`: Returns `true` when finished.
-  - Destructor automatically reclaims all coroutine resources (RAII).
+  - Destructor releases the handle, stack memory, and captured closure (RAII). It does **not** unwind locals on a suspended coroutine stack.
 - `libmeng::yield()`: Yield the currently running coroutine from any call stack depth.
 - `libmeng::current()`: Retrieve the current `libmeng::coroutine*` pointer.
+
+---
+
+## 📜 Contracts and limitations
+
+- **Create**: `meng_create` returns `NULL` if `func` is null, if the stack size after 16-byte rounding is outside `[MENG_MIN_STACK_SIZE, MENG_MAX_STACK_SIZE]`, if `argsize` exceeds `MENG_MAX_ARG_SIZE`, if size arithmetic would overflow, or if allocation fails. This matches the existing `NULL` failure style.
+- **Destroy / cancel**: `meng_delete` and `libmeng::coroutine`'s destructor free the stack (and, in C++, the closure). They do **not** unwind a suspended coroutine, so destructors of locals on that stack do not run. Let the coroutine finish if those destructors must run. Destroying the handle you are currently running on is rejected.
+- **Stack overflow**: A guard page is enabled by default (`-DMENG_GUARD_PAGE=ON`). The canary check runs in both Debug and Release (it does not depend on `assert`). Overflow is still undefined if the process continues past a missed check; the usual result with a guard page is a fault in that coroutine. Build with `-DMENG_GUARD_PAGE=OFF` only when you accept canary-only detection.
+- **Threads and reentrancy**: Do not call `meng_run` / `meng_yield` / `meng_delete` on the same handle from two threads at once. A handle that is not running may be resumed later on a different thread (sequential migration). Self-resume and `meng_yield` on a non-current handle are rejected. Independent handles on different threads are supported; that is not the same as sharing one handle concurrently.
+- **Sanitizers**: AddressSanitizer has limited visibility into custom coroutine stacks. Guard pages still catch many overflows. CI includes a Linux ASan job with this limitation in mind; the 10,000,000-switch benchmark is not run under ASan.
+- **CI coverage**: GitHub-hosted CI currently runs Linux x86_64 (GCC/Clang, Debug/Release, plus ASan), Windows x86_64 MinGW, and macOS Apple Silicon. Linux ARM64, Windows x86, and macOS Intel are implemented but not exercised in CI because matching hosted runners are not part of this workflow.
 
 ---
 

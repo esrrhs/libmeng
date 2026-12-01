@@ -111,9 +111,13 @@ void test_c_null_and_create_edges() {
     TEST_ASSERT(meng_end(def));
     meng_delete(def);
 
-    meng* aligned = meng_create(noop_worker, 1000, NULL, 0);
+    /* Sizes below the minimum (after 16-byte rounding) are rejected. */
+    TEST_ASSERT(meng_create(noop_worker, 1000, NULL, 0) == NULL);
+    TEST_ASSERT(meng_create(noop_worker, 40, NULL, 0) == NULL);
+
+    meng* aligned = meng_create(noop_worker, MENG_MIN_STACK_SIZE + 17, NULL, 0);
     TEST_ASSERT(aligned != NULL);
-    TEST_ASSERT(meng_get_stack_size(aligned) == 1008);
+    TEST_ASSERT(meng_get_stack_size(aligned) == MENG_MIN_STACK_SIZE + 32);
     meng_run(aligned);
     TEST_ASSERT(meng_end(aligned));
     meng_delete(aligned);

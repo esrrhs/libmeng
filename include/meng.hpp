@@ -34,7 +34,12 @@ inline coroutine* current() {
 }
 
 /**
- * @brief 现代 C++ 风格协程类，支持 RAII、Lambda 闭包、异常捕获与移动语义
+ * @brief 现代 C++ 风格协程类，支持 RAII（句柄与闭包）、Lambda、异常捕获与移动语义。
+ *
+ * 销毁契约：析构函数释放句柄、栈内存和 std::function 闭包，但不会展开
+ * 挂起中的协程栈。栈上局部对象的析构函数不会因此运行。若这些析构必须
+ * 执行，请先将协程运行结束。正在运行的协程不能销毁（会拒绝，以免释放当前栈）。
+ * 同一句柄不可并发使用；未运行的句柄可以顺序迁移到另一线程再 resume。
  */
 class coroutine {
 public:
@@ -48,7 +53,8 @@ public:
     /**
      * @brief 使用任意可调用对象构造协程
      * @param fn 可调用对象，如 lambda: [](){ ... }
-     * @param stack_size 协程栈大小（字节），默认为 64KB
+     * @param stack_size 协程栈大小（字节），默认为 64KB（传入 0 时由 C API 改为默认 64KB）。
+     *        非法尺寸或分配失败时得到空协程（raw() == nullptr，done() == true），不抛异常。
      */
     template <typename Callable,
               typename = typename std::enable_if<
@@ -61,7 +67,7 @@ public:
     }
 
     /**
-     * @brief 析构函数，遵循 RAII 自动释放协程资源
+     * @brief 析构函数：释放句柄与闭包。不会展开挂起栈上的局部对象。
      */
     ~coroutine() {
         destroy();
@@ -158,6 +164,10 @@ public:
 private:
     void destroy() noexcept {
         if (m_handle) {
+            if (meng_running() == m_handle) {
+                /* Refuse to free the stack we are running on. The handle leaks. */
+                return;
+            }
             meng_delete(m_handle);
             m_handle = nullptr;
         }

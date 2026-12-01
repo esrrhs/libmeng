@@ -19,13 +19,27 @@ add_executable(test_stability test_stability.cpp)
 target_link_libraries(test_stability PRIVATE meng Threads::Threads)
 add_test(NAME test_stability COMMAND test_stability)
 
+add_executable(test_c_smoke test_c_smoke.c)
+target_link_libraries(test_c_smoke PRIVATE meng)
+set_target_properties(test_c_smoke PROPERTIES LINKER_LANGUAGE CXX)
+add_test(NAME test_c_smoke COMMAND test_c_smoke)
+
+add_executable(test_overflow_child test_overflow_child.c)
+target_link_libraries(test_overflow_child PRIVATE meng)
+set_target_properties(test_overflow_child PROPERTIES LINKER_LANGUAGE CXX)
+
+add_executable(test_hardening test_hardening.cpp)
+target_link_libraries(test_hardening PRIVATE meng Threads::Threads)
+add_dependencies(test_hardening test_overflow_child)
+add_test(NAME test_hardening COMMAND test_hardening "$<TARGET_FILE:test_overflow_child>")
+
 if(MENG_BUILD_BENCHMARKS)
     add_executable(benchmark benchmark.cpp)
     target_link_libraries(benchmark PRIVATE meng)
 endif()
 
 # Set output directory to bin/ in build folder
-set_target_properties(test_basic test_cpp test_legacy test_stability
+set_target_properties(test_basic test_cpp test_legacy test_stability test_c_smoke test_overflow_child test_hardening
     PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
@@ -36,7 +50,7 @@ if(MENG_BUILD_BENCHMARKS)
     )
 endif()
 
-set_tests_properties(test_basic test_cpp test_legacy test_stability
+set_tests_properties(test_basic test_cpp test_legacy test_stability test_c_smoke test_hardening
     PROPERTIES
     TIMEOUT 120
 )

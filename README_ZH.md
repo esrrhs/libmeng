@@ -19,9 +19,9 @@
   - **原生 C API** (`meng.h`)：极简、零依赖、100% 向后兼容。
   - **现代 C++ 接口** (`meng.hpp`)：支持 C++11/14/17/20，具备 RAII 自动管理、Lambda 闭包、捕获变量、异常自动捕获与跨协程重新抛出、移动语义。
 - **协程嵌套调用**：支持协程内部创建并调度新协程。
-- **线程安全**：基于 `thread_local` 隔离，支持在多线程中并行运行各线程的独立协程。
+- **线程隔离**：基于 `thread_local` 隔离，支持在多个工作线程中并行运行**各自独立**的协程。同一句柄不可并发使用；未运行的句柄可以稍后在另一线程上恢复。
 - **严格遵循 ABI**：栈帧保证 16 字节对齐，安全支持 SSE / AVX 向量化指令。
-- **栈溢出检测**：提供 Magic Canary 金丝雀检测与栈边界校验。
+- **栈溢出加固**：默认在协程栈下方放置保护页（guard page），溢出通常会直接触发访问错误。栈底金丝雀在协程回到调用方以及销毁时检查，损坏则中止进程。这是检测与加固，并不表示溢出行为是良定义的，也不保证拦截每一次越界写入。
 - **现代 CMake 构建**：原生支持 `FetchContent`、`find_package(meng)` 与 CTest 自动化测试。
 
 ---
@@ -66,7 +66,7 @@ int main() {
     }
 
     std::cout << "Done! Final counter: " << counter << std::endl;
-    return 0; // RAII 自动销毁协程
+    return 0; // RAII 释放句柄、栈与闭包（不会析构挂起栈上的局部对象）
 }
 ```
 
@@ -119,7 +119,7 @@ int main() {
 ### 使用标准 CMake 构建
 ```bash
 # 配置构建目录
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DMENG_BUILD_TESTS=ON
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DMENG_BUILD_TESTS=ON -DMENG_GUARD_PAGE=ON
 
 # 编译
 cmake --build build -j
@@ -163,12 +163,12 @@ target_link_libraries(your_target PRIVATE meng::meng)
 ## 📖 API 说明
 
 ### C API (`meng.h`)
-- `meng * meng_create(meng_main func, size_t stacksize, const void * arg, size_t argsize)`: 创建协程对象，可指定栈大小和传入参数。
-- `void meng_run(meng * m)`: 执行或恢复该协程。
-- `void meng_yield(meng * m)`: 协程主动让出 CPU 执行权，返回调用者。
+- `meng * meng_create(meng_main func, size_t stacksize, const void * arg, size_t argsize)`: 创建协程。失败（`func` 为空、对齐后的栈 / 参数尺寸越界、整数溢出或分配失败）返回 `NULL`。`stacksize == 0` 表示使用 `MENG_DEFAULT_STACK_SIZE`（64 KB）；合法栈范围为 `[MENG_MIN_STACK_SIZE, MENG_MAX_STACK_SIZE]`。
+- `void meng_run(meng * m)`: 执行或恢复该协程。已结束、已在运行或自恢复的调用会被拒绝。
+- `void meng_yield(meng * m)`: 协程主动让出 CPU 执行权，返回调用者。仅允许对当前线程正在运行的句柄调用。
 - `void meng_yield_current(void)`: 当前运行的协程让出执行权（无需显式持有 `m` 指针）。
 - `bool meng_end(meng * m)`: 判断协程是否已运行完毕。
-- `void meng_delete(meng * m)`: 销毁协程并释放相关资源。
+- `void meng_delete(meng * m)`: 销毁协程并释放内存。不会展开挂起中的栈。拒绝释放正在运行的句柄。
 - `meng * meng_running(void)`: 获取当前线程正在运行的协程指针。
 - `void * meng_get_arg(meng * m)`: 获取协程参数缓冲区的指针。
 - `size_t meng_get_arg_size(meng * m)`: 获取协程参数大小。
@@ -177,12 +177,23 @@ target_link_libraries(your_target PRIVATE meng::meng)
 ### C++ API (`meng.hpp`)
 - `libmeng::coroutine`: 现代 C++ 协程类。
   - `coroutine(Callable&& fn, size_t stack_size = 64 * 1024)`: 构造并绑定任意可调用对象。
-  - `bool resume()`: 恢复执行；若有未处理异常会在主线程抛出。
-  - `void yield()`: 让出执行权。
+  - `bool resume()`: 恢复执行；若有未处理异常会在主线程抛出。无效或已在运行的句柄会被拒绝。
+  - `void yield()`: 让出执行权（仅对当前句柄合法）。
   - `bool done() const`: 检查是否结束。
-  - 析构函数遵循 RAII 自动释放。
+  - 析构函数按 RAII 释放句柄、栈内存与捕获的闭包；**不会**展开挂起栈上的局部对象。
 - `libmeng::yield()`: 任意调用深度让出当前协程。
 - `libmeng::current()`: 获取当前 `coroutine*`。
+
+---
+
+## 📜 契约与限制
+
+- **创建**：`meng_create` 在 `func` 为空、16 字节对齐后的栈大小超出 `[MENG_MIN_STACK_SIZE, MENG_MAX_STACK_SIZE]`、`argsize` 超过 `MENG_MAX_ARG_SIZE`、尺寸计算溢出或分配失败时返回 `NULL`，与原有失败风格一致。
+- **销毁 / 取消**：`meng_delete` 与 `libmeng::coroutine` 析构会释放栈（C++ 还会释放闭包），但**不会**展开挂起中的协程栈，因此栈上局部对象的析构函数不会运行。若这些析构必须执行，请先把协程运行结束。正在运行的句柄拒绝销毁。
+- **栈溢出**：默认开启保护页（`-DMENG_GUARD_PAGE=ON`）。金丝雀检查在 Debug 与 Release 下均有效，不依赖 `assert`。若检查未能拦截，溢出仍是未定义行为；有保护页时通常会在该协程上触发访问错误。只有在接受仅金丝雀检测时才使用 `-DMENG_GUARD_PAGE=OFF`。
+- **线程与重入**：禁止两个线程同时对同一句柄调用 `meng_run` / `meng_yield` / `meng_delete`。未运行的句柄可以稍后在另一线程恢复（顺序迁移）。自恢复以及对非当前句柄的 `meng_yield` 会被拒绝。各线程使用独立句柄是支持的，这不等于跨线程共享并并发操作同一个句柄。
+- **Sanitizer**：AddressSanitizer 对自定义协程栈的可见性有限；保护页仍能捕获许多溢出。CI 包含 Linux ASan 任务，并考虑到这一限制；ASan 任务不跑 1000 万次切换的 benchmark。
+- **CI 覆盖**：当前托管 CI 覆盖 Linux x86_64（GCC/Clang、Debug/Release，以及 ASan）、Windows x86_64 MinGW、macOS Apple Silicon。Linux ARM64、Windows x86、macOS Intel 已在代码中支持，但因没有对应的托管 runner，未加入本工作流。
 
 ---
 

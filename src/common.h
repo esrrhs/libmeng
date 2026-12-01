@@ -12,7 +12,13 @@
 #endif
 
 #define MENG_MAGIC 0xDEADBEEF
-#define MENG_DEFAULT_STACK_SIZE (64 * 1024)
+#define MENG_FLAG_GUARD_PAGE  1u
+#define MENG_FLAG_STACK_MMAP  2u
+#define MENG_FLAG_STACK_VM    4u
+
+#define MENG_CANARY_WORDS 4
+#define MENG_CANARY_SIZE  (MENG_CANARY_WORDS * 8)
+#define MENG_CANARY_VALUE 0xA5A5A5A5DEADBEEFULL
 
 enum meng_status
 {
@@ -24,7 +30,7 @@ enum meng_status
 struct meng
 {
 	meng_main func;
-	meng_status status;
+	int status;
 	char * father_context;
 	char * last_context;
 	char * stack;
@@ -32,6 +38,9 @@ struct meng
 	void * arg;
 	size_t argsize;
 	uint32_t magic;
+	uint32_t flags;
+	void * stack_region;
+	size_t stack_region_size;
 };
 
 // save old, load new
