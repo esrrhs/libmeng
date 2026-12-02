@@ -22,9 +22,10 @@
  * After rounding up to 16 bytes, stacksize must be in
  * [MENG_MIN_STACK_SIZE, MENG_MAX_STACK_SIZE].
  * The minimum leaves room for ABI startup (Windows x64 subtracts 40 bytes
- * from the initial stack pointer) plus the trampoline frame.
+ * from the initial stack pointer), the trampoline, and Debug frames on
+ * supported platforms (2 KiB was too tight on Windows x64 Debug).
  */
-#define MENG_MIN_STACK_SIZE (2 * 1024)
+#define MENG_MIN_STACK_SIZE (8 * 1024)
 #define MENG_MAX_STACK_SIZE (1024u * 1024u * 1024u)
 #define MENG_MAX_ARG_SIZE   MENG_MAX_STACK_SIZE
 

@@ -30,6 +30,7 @@ static int g_test_pass = 0;
 #define TEST_ASSERT(cond) do { \
     if (!(cond)) { \
         fprintf(stderr, "[FAIL] %s:%d: Assertion '%s' failed!\n", __FILE__, __LINE__, #cond); \
+        fflush(stderr); \
         abort(); \
     } \
 } while (0)
@@ -37,9 +38,11 @@ static int g_test_pass = 0;
 #define RUN_TEST(name) do { \
     g_test_count++; \
     printf("[RUN ] %s\n", #name); \
+    fflush(stdout); \
     name(); \
     g_test_pass++; \
     printf("[PASS] %s\n", #name); \
+    fflush(stdout); \
 } while (0)
 
 extern "C" void meng_test_force_alloc_fail(int count);
@@ -68,7 +71,7 @@ void test_create_rejects_overflow_and_tiny_stacks() {
     TEST_ASSERT(meng_create(noop_worker, 16, NULL, 0) == NULL);
     TEST_ASSERT(meng_create(noop_worker, 40, NULL, 0) == NULL);
     TEST_ASSERT(meng_create(noop_worker, 1024, NULL, 0) == NULL);
-    /* 2032 aligns to 2032, which is below the 2048 minimum. */
+    /* Just below the minimum stays below it after 16-byte rounding. */
     TEST_ASSERT(meng_create(noop_worker, MENG_MIN_STACK_SIZE - 16, NULL, 0) == NULL);
 
     TEST_ASSERT(meng_create(noop_worker, 16 * 1024, NULL, SIZE_MAX) == NULL);
@@ -83,7 +86,7 @@ void test_create_rejects_overflow_and_tiny_stacks() {
     TEST_ASSERT(meng_end(ok));
     meng_delete(ok);
 
-    /* 2033..2048 all align up to the minimum and must be accepted. */
+    /* Values that round up to the minimum must be accepted. */
     meng* aligned_min = meng_create(noop_worker, MENG_MIN_STACK_SIZE - 15, NULL, 0);
     TEST_ASSERT(aligned_min != NULL);
     TEST_ASSERT(meng_get_stack_size(aligned_min) == MENG_MIN_STACK_SIZE);
@@ -435,37 +438,55 @@ void test_stack_overflow_isolated() {
     bool signaled = false;
     TEST_ASSERT(spawn_overflow_child(&exit_code, &signaled));
 
-    /* Must not start (10), return normally (20), or fail to exec (99). */
-    TEST_ASSERT(exit_code != 10);
-    TEST_ASSERT(exit_code != 20);
-    TEST_ASSERT(exit_code != 99);
-    TEST_ASSERT(exit_code != 0);
-
+    /*
+     * The overflow must be isolated in the child and must not return
+     * normally. On macOS/BSD a guard-page fault is often SIGBUS (10);
+     * that is success when WIFSIGNALED, and must not be confused with a
+     * voluntary exit. Child voluntary codes are 70 (create failed) and
+     * 80 (returned), both of which fail this test.
+     */
 #ifdef _WIN32
-    bool ok = signaled
-        || exit_code == 3
-        || (unsigned)exit_code == 0xC0000005u
-        || (unsigned)exit_code == 0xC00000FDu
-        || (unsigned)exit_code == 0xC0000409u;
+    bool ok = false;
+    if (signaled) {
+        ok = exit_code == 3
+            || (unsigned)exit_code == 0xC0000005u
+            || (unsigned)exit_code == 0xC00000FDu
+            || (unsigned)exit_code == 0xC0000409u
+            || (unsigned)exit_code == 0x80000003u;
+    } else {
+        /* abort() may surface as exit code 3 without the NT severity bit. */
+        ok = exit_code == 3;
+    }
     if (!ok) {
-        fprintf(stderr, "overflow child unexpected Windows exit 0x%x\n", (unsigned)exit_code);
+        fprintf(stderr, "overflow child unexpected Windows signaled=%d exit 0x%x\n",
+                (int)signaled, (unsigned)exit_code);
+        fflush(stderr);
     }
     TEST_ASSERT(ok);
 #else
-    bool ok = signaled && (exit_code == SIGSEGV || exit_code == SIGABRT
-                           || exit_code == SIGBUS || exit_code == SIGILL);
-    /* ASan abort_on_error may exit with 1. */
-    if (!ok && !signaled && exit_code == 1)
-        ok = true;
+    bool ok = false;
+    if (signaled) {
+        ok = (exit_code == SIGSEGV || exit_code == SIGABRT
+              || exit_code == SIGBUS || exit_code == SIGILL);
+    } else {
+        /* ASan abort_on_error may _exit(1); never accept create-fail (70)
+         * or a normal return (80) or exec failure (99). */
+        ok = (exit_code == 1);
+    }
     if (!ok) {
         fprintf(stderr, "overflow child unexpected status signaled=%d code=%d\n",
                 (int)signaled, exit_code);
+        fflush(stderr);
     }
     TEST_ASSERT(ok);
 #endif
 }
 
 int main(int argc, char** argv) {
+    /* ctest pipes stdout; unbuffered logs survive a later crash. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     if (argc > 1 && argv[1] && argv[1][0])
         overflow_child_path = argv[1];
     else
