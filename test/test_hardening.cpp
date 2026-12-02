@@ -258,14 +258,15 @@ void test_self_resume_rejected() {
     meng_delete(m);
 }
 
+static void migrate_worker(meng* handle, void* arg, size_t argsize) {
+    (void)argsize;
+    int* p = (int*)arg;
+    *p = 1;
+    meng_yield(handle);
+    *p = 2;
+}
+
 void test_sequential_cross_thread_migration() {
-    static auto migrate_worker = [](meng* handle, void* arg, size_t argsize) {
-        (void)argsize;
-        int* p = (int*)arg;
-        *p = 1;
-        meng_yield(handle);
-        *p = 2;
-    };
     int val = 0;
     meng* m = meng_create(migrate_worker, 16 * 1024, &val, sizeof(val));
     TEST_ASSERT(m != NULL);

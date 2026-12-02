@@ -172,14 +172,13 @@ static void meng_check_canary(const meng * m)
 	}
 }
 
+/* Never call CRT stdio here: on Windows this may run on a custom
+ * coroutine stack (for example rejecting meng_yield of a non-current
+ * handle). Debug fprintf/_chkstk can then touch the guard page and
+ * kill the process. Rejection is silent; tests observe the no-op. */
 static void meng_contract_fail(const char * msg)
 {
-#ifndef NDEBUG
-	fprintf(stderr, "libmeng: contract violation: %s (rejected)\n", msg);
-	fflush(stderr);
-#else
 	(void)msg;
-#endif
 }
 
 static int status_load(const meng * m)
@@ -197,6 +196,17 @@ static int status_cas(meng * m, int expected, int desired)
 	int e = expected;
 	return __atomic_compare_exchange_n(&m->status, &e, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
+
+#if defined(_WIN32)
+/* Raw stack switching is safer once the thread is a fiber: Windows then
+ * expects TEB stack fields to move. Convert lazily, before the swap,
+ * while still on the OS thread stack. Nested meng_run is already a fiber. */
+static void meng_ensure_thread_is_fiber(void)
+{
+	if (!IsThreadAFiber())
+		ConvertThreadToFiber(NULL);
+}
+#endif
 
 extern "C" meng * get_meng()
 {
@@ -237,10 +247,17 @@ static void setup_initial_context(meng * ret)
 	*(long long *)(ret->last_context + CONTEXT_RSP_POS) = (long long)sp;
 	*(long long *)(ret->last_context + CONTEXT_RBP_POS) = (long long)sp;
 
-	// Windows x64 TEB StackBase, StackLimit, DeallocationStack
-	*(uintptr_t *)(ret->last_context + 240) = (uintptr_t)(ret->stack + ret->stacksize);
-	*(uintptr_t *)(ret->last_context + 248) = (uintptr_t)(ret->stack);
-	*(uintptr_t *)(ret->last_context + 256) = (uintptr_t)(ret->stack);
+	// Windows x64 TEB: StackBase / StackLimit / DeallocationStack /
+	// FiberData / GuaranteedStackBytes. DeallocationStack is the
+	// reserved-region base (the VirtualAlloc pointer), not mid-stack.
+	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_STACKBASE_POS) =
+		(uintptr_t)(ret->stack + ret->stacksize);
+	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_STACKLIMIT_POS) =
+		(uintptr_t)(ret->stack);
+	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_DEALLOC_POS) =
+		(uintptr_t)(ret->stack_region ? ret->stack_region : ret->stack);
+	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_FIBERDATA_POS) = 0;
+	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_GUARANTEED_POS) = 0;
 	#else
 	// Windows x86 32-bit
 	uintptr_t sp = (uintptr_t)(ret->stack + ret->stacksize);
@@ -431,6 +448,9 @@ MENG_API void meng_run(meng * m)
 	meng * old = g_current_meng;
 	g_current_meng = m;
 
+#if defined(_WIN32)
+	meng_ensure_thread_is_fiber();
+#endif
 	swap_context(m->father_context, m->last_context);
 
 	if (status_load(m) != ms_end)

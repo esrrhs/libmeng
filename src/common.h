@@ -59,6 +59,11 @@ extern "C" meng * get_meng();
 #define CONTEXT_RSP_POS (64)
 #define CONTEXT_RIP_POS (72)
 #define CONTEXT_RBP_POS (8)
+#define CONTEXT_TEB_STACKBASE_POS (240)
+#define CONTEXT_TEB_STACKLIMIT_POS (248)
+#define CONTEXT_TEB_DEALLOC_POS (256)
+#define CONTEXT_TEB_FIBERDATA_POS (264)
+#define CONTEXT_TEB_GUARANTEED_POS (272)
 #else
 // Windows x86 (32-bit)
 #define CONTEXT_SIZE (64)
