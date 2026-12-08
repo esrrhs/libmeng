@@ -18,6 +18,19 @@ option(MENG_BUILD_TESTS "Build test suite" ON)
 option(MENG_BUILD_BENCHMARKS "Build benchmark suite" ON)
 option(MENG_ENABLE_PROFILER "Enable gperftools profiler in legacy test" OFF)
 option(MENG_GUARD_PAGE "Place a protected guard page below each coroutine stack" ON)
+option(MENG_ENABLE_TEST_HOOKS "Export allocation-failure hooks used by the test suite" OFF)
+
+if(MENG_BUILD_TESTS AND NOT MENG_ENABLE_TEST_HOOKS)
+    set(MENG_ENABLE_TEST_HOOKS ON)
+endif()
+
+# MSVC is not supported: context switching uses GAS .S assembly and
+# status atomics use GCC/Clang __atomic_* builtins.
+if(MSVC)
+    message(FATAL_ERROR
+        "libmeng does not support MSVC. Use GCC, Clang, or MinGW-w64 "
+        "(GAS assembly + __atomic builtins). See README.md.")
+endif()
 
 # Platform / Architecture Assembly Selection
 if(WIN32)
@@ -52,16 +65,28 @@ target_include_directories(meng
 
 target_compile_features(meng PUBLIC cxx_std_11)
 
-if(MSVC)
-    target_compile_options(meng PRIVATE /W4)
-else()
-    target_compile_options(meng PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+target_compile_options(meng PRIVATE -Wall -Wextra -Wpedantic)
 
 if(MENG_GUARD_PAGE)
-    target_compile_definitions(meng PRIVATE MENG_GUARD_PAGE=1)
+    target_compile_definitions(meng PUBLIC MENG_GUARD_PAGE=1)
 else()
-    target_compile_definitions(meng PRIVATE MENG_GUARD_PAGE=0)
+    target_compile_definitions(meng PUBLIC MENG_GUARD_PAGE=0)
+endif()
+
+if(MENG_ENABLE_TEST_HOOKS)
+    target_compile_definitions(meng PRIVATE MENG_ENABLE_TEST_HOOKS=1)
+endif()
+
+if(BUILD_SHARED_LIBS)
+    target_compile_definitions(meng
+        PRIVATE MENG_BUILDING_DLL
+        PUBLIC MENG_DLL
+    )
+    set_target_properties(meng PROPERTIES
+        C_VISIBILITY_PRESET hidden
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
 endif()
 
 # Installation & CMake Package Configuration

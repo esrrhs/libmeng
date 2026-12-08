@@ -48,6 +48,24 @@ static int g_test_pass = 0;
 extern "C" void meng_test_force_alloc_fail(int count);
 extern "C" void meng_test_force_alloc_fail_after(int succeed_count, int fail_count);
 
+static int g_contract_hits = 0;
+static char g_contract_last[128];
+
+static void test_contract_hook(const char* msg) {
+    /* Intentionally avoid CRT stdio: this may run on a coroutine stack. */
+    g_contract_hits++;
+    if (!msg) {
+        g_contract_last[0] = '\0';
+        return;
+    }
+    size_t n = 0;
+    while (msg[n] && n + 1 < sizeof(g_contract_last)) {
+        g_contract_last[n] = msg[n];
+        n++;
+    }
+    g_contract_last[n] = '\0';
+}
+
 static void noop_worker(meng* m, void* arg, size_t argsize) {
     (void)m;
     (void)arg;
@@ -344,6 +362,65 @@ void test_delete_while_running_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Guard-page query, contract hook, and create fallback documentation surface
+// ---------------------------------------------------------------------------
+
+void test_has_guard_page_on_normal_create() {
+    meng* m = meng_create(noop_worker, 16 * 1024, NULL, 0);
+    TEST_ASSERT(m != NULL);
+#if MENG_GUARD_PAGE
+    TEST_ASSERT(meng_has_guard_page(m));
+#else
+    TEST_ASSERT(!meng_has_guard_page(m));
+#endif
+    TEST_ASSERT(!meng_has_guard_page(NULL));
+    meng_run(m);
+    TEST_ASSERT(meng_end(m));
+    meng_delete(m);
+}
+
+void test_contract_fail_hook_observes_rejection() {
+    g_contract_hits = 0;
+    g_contract_last[0] = '\0';
+    meng_set_contract_fail_hook(test_contract_hook);
+
+    g_other_handle = meng_create(noop_worker, 8 * 1024, NULL, 0);
+    TEST_ASSERT(g_other_handle != NULL);
+    meng* m = meng_create(yield_non_current_worker, 16 * 1024, NULL, 0);
+    TEST_ASSERT(m != NULL);
+
+    g_yield_steps = 0;
+    meng_run(m);
+    TEST_ASSERT(g_yield_steps == 2);
+    TEST_ASSERT(g_contract_hits >= 1);
+    TEST_ASSERT(g_contract_last[0] != '\0');
+
+    meng_run(m);
+    TEST_ASSERT(meng_end(m));
+    meng_run(g_other_handle);
+    TEST_ASSERT(meng_end(g_other_handle));
+    meng_delete(m);
+    meng_delete(g_other_handle);
+    g_other_handle = nullptr;
+
+    meng_set_contract_fail_hook(NULL);
+    g_contract_hits = 0;
+    /* Default silent path still rejects without requiring a hook. */
+    meng* a = meng_create(noop_worker, 8 * 1024, NULL, 0);
+    meng* b = meng_create(yield_non_current_worker, 16 * 1024, NULL, 0);
+    g_other_handle = a;
+    g_yield_steps = 0;
+    meng_run(b);
+    TEST_ASSERT(g_yield_steps == 2);
+    TEST_ASSERT(g_contract_hits == 0);
+    meng_run(b);
+    meng_run(a);
+    meng_delete(b);
+    meng_delete(a);
+    g_other_handle = nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // Overflow child: isolated subprocess must fault or abort, not return normally
 // ---------------------------------------------------------------------------
 
@@ -506,6 +583,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_sequential_cross_thread_migration);
     RUN_TEST(test_concurrent_run_rejected);
     RUN_TEST(test_delete_while_running_rejected);
+    RUN_TEST(test_has_guard_page_on_normal_create);
+    RUN_TEST(test_contract_fail_hook_observes_rejection);
     RUN_TEST(test_stack_overflow_isolated);
 
     printf("\nAll %d hardening tests passed!\n", g_test_pass);

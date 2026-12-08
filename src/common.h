@@ -54,7 +54,7 @@ extern "C" meng * get_meng();
 
 #if defined(_WIN32)
 #if defined(__x86_64__) || defined(_M_X64)
-// Windows x64 MinGW (registers: 240 bytes, TEB limits: 24 bytes)
+// Windows x64 MinGW (registers: 240 bytes, TEB fields: 40 bytes, pad to 288)
 #define CONTEXT_SIZE (288)
 #define CONTEXT_RSP_POS (64)
 #define CONTEXT_RIP_POS (72)
@@ -65,14 +65,21 @@ extern "C" meng * get_meng();
 #define CONTEXT_TEB_FIBERDATA_POS (264)
 #define CONTEXT_TEB_GUARANTEED_POS (272)
 #else
-// Windows x86 (32-bit)
+// Windows x86 32-bit (callee-saved + TEB fields; keep 64-byte context)
 #define CONTEXT_SIZE (64)
 #define CONTEXT_RSP_POS (16)
 #define CONTEXT_RIP_POS (20)
 #define CONTEXT_RBP_POS (4)
+#define CONTEXT_TEB_STACKBASE_POS (24)
+#define CONTEXT_TEB_STACKLIMIT_POS (28)
+#define CONTEXT_TEB_DEALLOC_POS (32)
+#define CONTEXT_TEB_FIBERDATA_POS (36)
+#define CONTEXT_TEB_GUARANTEED_POS (40)
 #endif
 #elif defined(__x86_64__) || defined(_M_X64)
 // Linux / macOS System V AMD64:
+// Layout includes caller-saved GPRs and xmm0-7 for historical completeness.
+// MXCSR and x87 control word are not saved/restored.
 #define CONTEXT_SIZE (264)
 #define CONTEXT_RIP_POS (64)
 #define CONTEXT_RBP_POS (56)

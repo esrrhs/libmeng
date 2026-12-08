@@ -1,4 +1,11 @@
 .text
+
+#if defined(__ELF__)
+.hidden swap_context
+.hidden _swap_context
+.hidden ini_context
+.hidden _ini_context
+#endif
 .globl swap_context
 .globl _swap_context
 #if defined(__ELF__)

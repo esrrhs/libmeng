@@ -21,10 +21,40 @@ swap_context:
 	movl	(%esp), %ecx
 	movl	%ecx, 20(%eax)
 
+	/*
+	 * Windows x86 TEB fields via FS (offsets differ from x64 GS).
+	 *   StackBase            fs:0x04
+	 *   StackLimit           fs:0x08
+	 *   FiberData            fs:0x10
+	 *   DeallocationStack    fs:0xe0c
+	 *   GuaranteedStackBytes fs:0xf78
+	 */
+	movl	%fs:0x04, %ecx
+	movl	%ecx, 24(%eax)
+	movl	%fs:0x08, %ecx
+	movl	%ecx, 28(%eax)
+	movl	%fs:0xe0c, %ecx
+	movl	%ecx, 32(%eax)
+	movl	%fs:0x10, %ecx
+	movl	%ecx, 36(%eax)
+	movl	%fs:0xf78, %ecx
+	movl	%ecx, 40(%eax)
+
 	movl	0(%edx), %ebx
 	movl	4(%edx), %ebp
 	movl	8(%edx), %esi
 	movl	12(%edx), %edi
+
+	movl	24(%edx), %ecx
+	movl	%ecx, %fs:0x04
+	movl	28(%edx), %ecx
+	movl	%ecx, %fs:0x08
+	movl	32(%edx), %ecx
+	movl	%ecx, %fs:0xe0c
+	movl	36(%edx), %ecx
+	movl	%ecx, %fs:0x10
+	movl	40(%edx), %ecx
+	movl	%ecx, %fs:0xf78
 
 	movl	16(%edx), %esp
 	pushl	20(%edx)

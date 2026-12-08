@@ -13,7 +13,7 @@
 - **极速上下文切换**：基于手写轻量汇编，单次上下文切换延迟仅 **~25 ns**，吞吐量可达 **~4000 万次/秒**。
 - **跨平台与多架构支持**：
   - Linux (x86_64, aarch64 / ARM64, GCC / Clang)
-  - Windows (x86_64, x86, MinGW-w64)
+  - Windows (x86_64, x86, MinGW-w64 / 面向 MinGW 的 Clang；**不支持 MSVC**)
   - macOS (Apple Silicon ARM64, Intel x86_64, Apple Clang)
 - **双重 API 接口**：
   - **原生 C API** (`meng.h`)：极简、零依赖、100% 向后兼容。
@@ -21,7 +21,7 @@
 - **协程嵌套调用**：支持协程内部创建并调度新协程。
 - **线程隔离**：基于 `thread_local` 隔离，支持在多个工作线程中并行运行**各自独立**的协程。同一句柄不可并发使用；未运行的句柄可以稍后在另一线程上恢复。
 - **严格遵循 ABI**：栈帧保证 16 字节对齐，安全支持 SSE / AVX 向量化指令。
-- **栈溢出加固**：默认在协程栈下方放置保护页（guard page），溢出通常会直接触发访问错误。栈底金丝雀在协程回到调用方以及销毁时检查，损坏则中止进程。这是检测与加固，并不表示溢出行为是良定义的，也不保证拦截每一次越界写入。
+- **栈溢出加固**：默认在协程栈下方放置保护页（guard page），溢出通常会直接触发访问错误。若 `mmap` / `VirtualAlloc` 失败，创建会回退到无保护页的 `malloc`（仅金丝雀），可用 `meng_has_guard_page` 查询。栈底金丝雀在协程回到调用方以及销毁时检查，损坏则中止进程。这是检测与加固，并不表示溢出行为是良定义的，也不保证拦截每一次越界写入。
 - **现代 CMake 构建**：原生支持 `FetchContent`、`find_package(meng)` 与 CTest 自动化测试。
 
 ---
@@ -108,7 +108,7 @@ int main() {
 
 ### 环境要求
 - CMake 3.15 或更高版本
-- GCC 4.8+ / Clang 3.8+ / MSVC 2015+ (支持 C++11 标准)
+- GCC 4.8+ / Clang 3.8+ / MinGW-w64（C++11）。**不支持 MSVC**（依赖 GAS `.S` 汇编与 `__atomic_*` 内建）。
 
 ### 一键构建与测试
 ```bash
@@ -173,6 +173,8 @@ target_link_libraries(your_target PRIVATE meng::meng)
 - `void * meng_get_arg(meng * m)`: 获取协程参数缓冲区的指针。
 - `size_t meng_get_arg_size(meng * m)`: 获取协程参数大小。
 - `size_t meng_get_stack_size(meng * m)`: 获取协程栈容量。
+- `bool meng_has_guard_page(const meng * m)`: 该句柄是否带有保护页（`NULL`、`MENG_GUARD_PAGE=OFF` 或 malloc 回退时为 false）。
+- `void meng_set_contract_fail_hook(meng_contract_fail_fn hook)`: 可选的契约失败观察回调；默认静默。回调可能在自定义栈上运行，Windows Debug 下不要在其中使用 CRT 标准 IO。
 
 ### C++ API (`meng.hpp`)
 - `libmeng::coroutine`: 现代 C++ 协程类。
@@ -190,10 +192,15 @@ target_link_libraries(your_target PRIVATE meng::meng)
 
 - **创建**：`meng_create` 在 `func` 为空、16 字节对齐后的栈大小超出 `[MENG_MIN_STACK_SIZE, MENG_MAX_STACK_SIZE]`、`argsize` 超过 `MENG_MAX_ARG_SIZE`、尺寸计算溢出或分配失败时返回 `NULL`，与原有失败风格一致。
 - **销毁 / 取消**：`meng_delete` 与 `libmeng::coroutine` 析构会释放栈（C++ 还会释放闭包），但**不会**展开挂起中的协程栈，因此栈上局部对象的析构函数不会运行。若这些析构必须执行，请先把协程运行结束。正在运行的句柄拒绝销毁。
-- **栈溢出**：默认开启保护页（`-DMENG_GUARD_PAGE=ON`）。金丝雀检查在 Debug 与 Release 下均有效，不依赖 `assert`。若检查未能拦截，溢出仍是未定义行为；有保护页时通常会在该协程上触发访问错误。只有在接受仅金丝雀检测时才使用 `-DMENG_GUARD_PAGE=OFF`。
+- **栈溢出**：默认开启保护页（`-DMENG_GUARD_PAGE=ON`）。若操作系统映射（`mmap` / `VirtualAlloc`）失败，`meng_create` 会回退到无保护页的 `malloc` 并仍安装金丝雀，可用 `meng_has_guard_page` 检测。金丝雀检查在 Debug 与 Release 下均有效，不依赖 `assert`。若检查未能拦截，溢出仍是未定义行为；有保护页时通常会在该协程上触发访问错误。只有在接受仅金丝雀检测时才使用 `-DMENG_GUARD_PAGE=OFF`。
+- **C 入口与异常**：C trampoline **不会**捕获 C++ 异常。以 C（或 `extern "C"`）编写的 `meng_main` 不得抛出异常。请使用 `meng.hpp`，它在自己的入口包装里捕获并在 `resume()` 时重新抛出。
+- **Windows fiber**：第一次成功的 `meng_run` 会通过 `ConvertThreadToFiber` 把调用线程转成 fiber。库不会调用 `ConvertFiberToThread`，因此该线程之后会一直保持 fiber。若转换失败，`meng_run` 被拒绝（不换栈），句柄回到可再次启动的状态，已安装的契约 hook 可能观察到失败；不会因此 abort 进程。
+- **契约失败**：非法的 `meng_run` / `meng_yield` / `meng_delete` 会被拒绝，不切换也不释放。默认静默（在自定义栈上更安全）。可选的 `meng_set_contract_fail_hook` 可观察原因；在 Windows Debug 的协程栈上，hook 不得调用 CRT 标准 IO。
 - **线程与重入**：禁止两个线程同时对同一句柄调用 `meng_run` / `meng_yield` / `meng_delete`。未运行的句柄可以稍后在另一线程恢复（顺序迁移）。自恢复以及对非当前句柄的 `meng_yield` 会被拒绝。各线程使用独立句柄是支持的，这不等于跨线程共享并并发操作同一个句柄。
+- **上下文寄存器（Linux x86_64）**：`swap_context` 出于历史完整性保存了一组偏保守的 GPR/XMM。**不保存、不恢复 MXCSR 与 x87 控制字。** 按 System V ABI，XMM 在跨过 `meng_yield` / `meng_run` 调用时由调用方负责；不要依赖切换后残留的 MXCSR/x87 CW。
+- **编译器支持**：仅 GCC、Clang、MinGW-w64。不支持 MSVC。
 - **Sanitizer**：AddressSanitizer 对自定义协程栈的可见性有限；保护页仍能捕获许多溢出。CI 包含 Linux ASan 任务，并考虑到这一限制；ASan 任务不跑 1000 万次切换的 benchmark。
-- **CI 覆盖**：当前托管 CI 覆盖 Linux x86_64（GCC/Clang、Debug/Release，以及 ASan）、Windows x86_64 MinGW、macOS Apple Silicon。Linux ARM64、Windows x86、macOS Intel 已在代码中支持，但因没有对应的托管 runner，未加入本工作流。
+- **CI 覆盖**：当前托管 CI 覆盖 Linux x86_64（GCC/Clang、Debug/Release，以及 ASan）、Windows x86_64 MinGW、macOS Apple Silicon。Linux ARM64、Windows x86、macOS Intel 已在代码中支持，但因没有对应的托管 runner，未加入本工作流。Windows x86 的 TEB 切换已在代码中实现；本工作区未在 32 位 Windows 主机上实跑。
 
 ---
 

@@ -25,6 +25,9 @@
 
 static thread_local meng * g_current_meng = nullptr;
 
+static meng_contract_fail_fn g_contract_hook = nullptr;
+
+#if defined(MENG_ENABLE_TEST_HOOKS)
 static int g_alloc_succeed_before_fail = 0;
 static int g_alloc_fail_remaining = 0;
 
@@ -54,6 +57,12 @@ static int should_fail_alloc(void)
 	}
 	return 0;
 }
+#else
+static int should_fail_alloc(void)
+{
+	return 0;
+}
+#endif
 
 static bool size_add(size_t a, size_t b, size_t * out)
 {
@@ -175,10 +184,18 @@ static void meng_check_canary(const meng * m)
 /* Never call CRT stdio here: on Windows this may run on a custom
  * coroutine stack (for example rejecting meng_yield of a non-current
  * handle). Debug fprintf/_chkstk can then touch the guard page and
- * kill the process. Rejection is silent; tests observe the no-op. */
+ * kill the process. Default rejection is silent; an optional hook may
+ * observe the message but must itself avoid CRT stdio on that stack. */
 static void meng_contract_fail(const char * msg)
 {
-	(void)msg;
+	meng_contract_fail_fn hook = g_contract_hook;
+	if (hook)
+		hook(msg);
+}
+
+MENG_API void meng_set_contract_fail_hook(meng_contract_fail_fn hook)
+{
+	g_contract_hook = hook;
 }
 
 static int status_load(const meng * m)
@@ -200,11 +217,14 @@ static int status_cas(meng * m, int expected, int desired)
 #if defined(_WIN32)
 /* Raw stack switching is safer once the thread is a fiber: Windows then
  * expects TEB stack fields to move. Convert lazily, before the swap,
- * while still on the OS thread stack. Nested meng_run is already a fiber. */
-static void meng_ensure_thread_is_fiber(void)
+ * while still on the OS thread stack. Nested meng_run is already a fiber.
+ * The library never calls ConvertFiberToThread; after the first successful
+ * meng_run the thread stays a fiber for the rest of its life. */
+static int meng_ensure_thread_is_fiber(void)
 {
-	if (!IsThreadAFiber())
-		ConvertThreadToFiber(NULL);
+	if (IsThreadAFiber())
+		return 1;
+	return ConvertThreadToFiber(NULL) != NULL ? 1 : 0;
 }
 #endif
 
@@ -228,6 +248,9 @@ static void meng_trampoline()
 	assert(m);
 	if (m->func)
 	{
+		/* C trampoline does not catch C++ exceptions. C entry points must
+		 * not throw; the C++ wrapper (meng.hpp) catches inside its own
+		 * entry_func before returning to this trampoline. */
 		m->func(m, m->arg, m->argsize);
 	}
 	on_meng_main_quit();
@@ -259,7 +282,7 @@ static void setup_initial_context(meng * ret)
 	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_FIBERDATA_POS) = 0;
 	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_GUARANTEED_POS) = 0;
 	#else
-	// Windows x86 32-bit
+	// Windows x86 32-bit ABI + TEB (FS offsets, not GS)
 	uintptr_t sp = (uintptr_t)(ret->stack + ret->stacksize);
 	sp = (sp & ~0xFULL) - 16;
 
@@ -267,9 +290,14 @@ static void setup_initial_context(meng * ret)
 	*(long *)(ret->last_context + CONTEXT_RSP_POS) = (long)sp;
 	*(long *)(ret->last_context + CONTEXT_RBP_POS) = (long)sp;
 
-	// Windows x86 TEB StackBase and StackLimit
-	*(uint32_t *)(ret->last_context + 24) = (uint32_t)(uintptr_t)(ret->stack + ret->stacksize);
-	*(uint32_t *)(ret->last_context + 28) = (uint32_t)(uintptr_t)(ret->stack);
+	*(uint32_t *)(ret->last_context + CONTEXT_TEB_STACKBASE_POS) =
+		(uint32_t)(uintptr_t)(ret->stack + ret->stacksize);
+	*(uint32_t *)(ret->last_context + CONTEXT_TEB_STACKLIMIT_POS) =
+		(uint32_t)(uintptr_t)(ret->stack);
+	*(uint32_t *)(ret->last_context + CONTEXT_TEB_DEALLOC_POS) =
+		(uint32_t)(uintptr_t)(ret->stack_region ? ret->stack_region : ret->stack);
+	*(uint32_t *)(ret->last_context + CONTEXT_TEB_FIBERDATA_POS) = 0;
+	*(uint32_t *)(ret->last_context + CONTEXT_TEB_GUARANTEED_POS) = 0;
 	#endif
 #elif defined(__x86_64__) || defined(_M_X64)
 	// Linux / macOS System V AMD64 ABI:
@@ -445,12 +473,19 @@ MENG_API void meng_run(meng * m)
 		return;
 	}
 
+#if defined(_WIN32)
+	/* Convert before publishing g_current_meng / swapping stacks. */
+	if (!meng_ensure_thread_is_fiber())
+	{
+		status_store(m, ms_start);
+		meng_contract_fail("ConvertThreadToFiber failed");
+		return;
+	}
+#endif
+
 	meng * old = g_current_meng;
 	g_current_meng = m;
 
-#if defined(_WIN32)
-	meng_ensure_thread_is_fiber();
-#endif
 	swap_context(m->father_context, m->last_context);
 
 	if (status_load(m) != ms_end)
@@ -535,4 +570,9 @@ MENG_API size_t meng_get_arg_size(meng * m)
 MENG_API size_t meng_get_stack_size(meng * m)
 {
 	return m ? m->stacksize : 0;
+}
+
+MENG_API bool meng_has_guard_page(const meng * m)
+{
+	return m && (m->flags & MENG_FLAG_GUARD_PAGE) != 0;
 }

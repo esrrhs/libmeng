@@ -1,4 +1,11 @@
 .text
+
+#if defined(__ELF__)
+.hidden swap_context
+.hidden _swap_context
+.hidden ini_context
+.hidden _ini_context
+#endif
 .globl swap_context
 .globl _swap_context
 #if defined(__ELF__)
@@ -37,7 +44,9 @@ _swap_context:
 	movq	%r14, 120(%rdi)
 	movq	%r15, 128(%rdi)
 	
-	/* Save XMM registers */
+	/* Save XMM registers (xmm0-7). System V treats XMM as caller-saved
+	 * across calls; these saves are historical/conservative.
+	 * MXCSR and the x87 control word are intentionally not saved. */
 	movdqu	%xmm0, 136(%rdi)
 	movdqu	%xmm1, 152(%rdi)
 	movdqu	%xmm2, 168(%rdi)
