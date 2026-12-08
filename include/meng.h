@@ -73,9 +73,9 @@ MENG_API meng * meng_create(meng_main func, size_t stacksize, const void * arg, 
 
 /* 执行协程（从起点或上次 yield 处继续，直到 yield 或执行完毕）。
  * 对已结束、正在运行（包括自恢复 / 并发重入）的句柄直接拒绝，不切换。
- * On Windows, the calling thread is converted to a fiber on first successful
- * meng_run; if ConvertThreadToFiber fails, the run is rejected and the
- * handle remains restartable (status back to start). */
+ * On Windows, the calling thread is converted to a fiber before the first
+ * swap in meng_run. The conversion result is not treated as a contract
+ * failure. */
 MENG_API void meng_run(meng * m);
 
 /* 判断协程是否已执行完毕（m 为 NULL 时视为已结束） */

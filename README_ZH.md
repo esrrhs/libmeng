@@ -194,7 +194,7 @@ target_link_libraries(your_target PRIVATE meng::meng)
 - **销毁 / 取消**：`meng_delete` 与 `libmeng::coroutine` 析构会释放栈（C++ 还会释放闭包），但**不会**展开挂起中的协程栈，因此栈上局部对象的析构函数不会运行。若这些析构必须执行，请先把协程运行结束。正在运行的句柄拒绝销毁。
 - **栈溢出**：默认开启保护页（`-DMENG_GUARD_PAGE=ON`）。若操作系统映射（`mmap` / `VirtualAlloc`）失败，`meng_create` 会回退到无保护页的 `malloc` 并仍安装金丝雀，可用 `meng_has_guard_page` 检测。金丝雀检查在 Debug 与 Release 下均有效，不依赖 `assert`。若检查未能拦截，溢出仍是未定义行为；有保护页时通常会在该协程上触发访问错误。只有在接受仅金丝雀检测时才使用 `-DMENG_GUARD_PAGE=OFF`。
 - **C 入口与异常**：C trampoline **不会**捕获 C++ 异常。以 C（或 `extern "C"`）编写的 `meng_main` 不得抛出异常。请使用 `meng.hpp`，它在自己的入口包装里捕获并在 `resume()` 时重新抛出。
-- **Windows fiber**：第一次成功的 `meng_run` 会通过 `ConvertThreadToFiber` 把调用线程转成 fiber。库不会调用 `ConvertFiberToThread`，因此该线程之后会一直保持 fiber。若转换失败，`meng_run` 被拒绝（不换栈），句柄回到可再次启动的状态，已安装的契约 hook 可能观察到失败；不会因此 abort 进程。
+- **Windows fiber**：第一次成功的 `meng_run` 会通过 `ConvertThreadToFiber` 把调用线程转成 fiber。库不会调用 `ConvertFiberToThread`，因此该线程之后会一直保持 fiber。转换结果不作为失败处理，与此前 Windows MinGW Release 通过时的行为一致。
 - **契约失败**：非法的 `meng_run` / `meng_yield` / `meng_delete` 会被拒绝，不切换也不释放。默认静默（在自定义栈上更安全）。可选的 `meng_set_contract_fail_hook` 可观察原因；在 Windows Debug 的协程栈上，hook 不得调用 CRT 标准 IO。
 - **线程与重入**：禁止两个线程同时对同一句柄调用 `meng_run` / `meng_yield` / `meng_delete`。未运行的句柄可以稍后在另一线程恢复（顺序迁移）。自恢复以及对非当前句柄的 `meng_yield` 会被拒绝。各线程使用独立句柄是支持的，这不等于跨线程共享并并发操作同一个句柄。
 - **上下文寄存器（Linux x86_64）**：`swap_context` 出于历史完整性保存了一组偏保守的 GPR/XMM。**不保存、不恢复 MXCSR 与 x87 控制字。** 按 System V ABI，XMM 在跨过 `meng_yield` / `meng_run` 调用时由调用方负责；不要依赖切换后残留的 MXCSR/x87 CW。

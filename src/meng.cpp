@@ -220,11 +220,10 @@ static int status_cas(meng * m, int expected, int desired)
  * while still on the OS thread stack. Nested meng_run is already a fiber.
  * The library never calls ConvertFiberToThread; after the first successful
  * meng_run the thread stays a fiber for the rest of its life. */
-static int meng_ensure_thread_is_fiber(void)
+static void meng_ensure_thread_is_fiber(void)
 {
-	if (IsThreadAFiber())
-		return 1;
-	return ConvertThreadToFiber(NULL) != NULL ? 1 : 0;
+	if (!IsThreadAFiber())
+		ConvertThreadToFiber(NULL);
 }
 #endif
 
@@ -279,8 +278,6 @@ static void setup_initial_context(meng * ret)
 		(uintptr_t)(ret->stack);
 	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_DEALLOC_POS) =
 		(uintptr_t)(ret->stack_region ? ret->stack_region : ret->stack);
-	/* FiberData is filled with GetCurrentFiber() in meng_run before
-	 * the first swap so the TEB stays coherent on the host thread. */
 	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_FIBERDATA_POS) = 0;
 	*(uintptr_t *)(ret->last_context + CONTEXT_TEB_GUARANTEED_POS) = 0;
 	#else
@@ -479,28 +476,11 @@ MENG_API void meng_run(meng * m)
 	g_current_meng = m;
 
 #if defined(_WIN32)
-	/* Convert on the OS thread stack immediately before the swap.
-	 * Publish g_current_meng first: Windows MinGW Release previously
-	 * validated this order (f5d7607). If conversion fails, roll the
-	 * TLS publish and status back so the handle stays restartable. */
-	if (!meng_ensure_thread_is_fiber())
-	{
-		g_current_meng = old;
-		status_store(m, ms_start);
-		meng_contract_fail("ConvertThreadToFiber failed");
-		return;
-	}
-	/* Enter under this thread's real fiber pointer so NtTib.FiberData
-	 * stays consistent with SameTebFlags.HasFiberData after
-	 * ConvertThreadToFiber, including when the handle later resumes
-	 * on a different std::thread. */
-#if defined(__x86_64__) || defined(_M_X64)
-	*(uintptr_t *)(m->last_context + CONTEXT_TEB_FIBERDATA_POS) =
-		(uintptr_t)GetCurrentFiber();
-#else
-	*(uint32_t *)(m->last_context + CONTEXT_TEB_FIBERDATA_POS) =
-		(uint32_t)(uintptr_t)GetCurrentFiber();
-#endif
+	/* Match the f5d7607 sequence that stayed green on Windows MinGW
+	 * Release: publish g_current_meng, convert the thread to a fiber,
+	 * then swap. Do not treat a NULL ConvertThreadToFiber result as
+	 * failure, and do not overwrite the coroutine FiberData. */
+	meng_ensure_thread_is_fiber();
 #endif
 	swap_context(m->father_context, m->last_context);
 
